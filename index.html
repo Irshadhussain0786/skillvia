@@ -1686,6 +1686,9 @@
       for(k in b.done) if(b.done[k]) out.done[k] = true;
       for(k in b.quiz) if(out.quiz[k] === undefined || b.quiz[k] > out.quiz[k]) out.quiz[k] = b.quiz[k];
       if(b.pro) out.pro = true;
+      /* Pro kisi bhi copy mein on ho to wahi final hai: purani copy ka pending/rejected
+         status saath nahi aata, aur pro=false wali copy pro=true ko kabhi nahi dabati */
+      if(out.pro){ out.proPending = ''; out.proPendingAt = 0; out.proRejected = ''; }
       if(!out.certName && b.certName) out.certName = b.certName;
       if(!out.proPending && b.proPending){ out.proPending = b.proPending; out.proPendingAt = b.proPendingAt || 0; }
       if(!out.proRejected && b.proRejected) out.proRejected = b.proRejected;
@@ -1758,6 +1761,7 @@
     var _cloudSaveTimer = null;
     function cloudSaveProgress(){
       if(!fbReady || !currentUid || !currentUser) return;
+      enforceCloudPro();
       if(_cloudSaveTimer) clearTimeout(_cloudSaveTimer);
       _cloudSaveTimer = setTimeout(function(){
         try {
@@ -1765,10 +1769,22 @@
         } catch(e){}
       }, 400);
     }
+    /* Cloud ne jis account ke liye Pro confirm kar diya ho us ka record: is device ki
+       koi purani local copy (pro=false) us Pro ko kabhi wapas off nahi kar sakti —
+       na memory mein, na local save mein, na cloud save mein */
+    var cloudProSeenUid = null;
     function cloudLoadProfile(uid, cb){
       fbUserDoc(uid).get().then(function(snap){
-        cb(snap.exists ? (snap.data() || {}) : null);
+        var prof = snap.exists ? (snap.data() || {}) : null;
+        if(prof && prof.data && prof.data.pro === true) cloudProSeenUid = uid;
+        cb(prof);
       }).catch(function(){ cb(null); });
+    }
+    /* Cloud-confirmed Pro ko local state par bhi pakka kar do — har save se pehle */
+    function enforceCloudPro(){
+      if(cloudProSeenUid && currentUid && cloudProSeenUid === currentUid && state && !state.pro){
+        state.pro = true; state.proPending = ''; state.proRejected = '';
+      }
     }
     /* TID submit hote hi payment ka record cloud mein: admin ko naam, email, TID,
        amount aur waqt ke saath pending payment isi collection se milti hai */
@@ -1811,6 +1827,7 @@
     var authMode = 'login';
     function saveProgress(){
       if(!currentUser) return;
+      enforceCloudPro();
       cloudSaveProgress();
       var users = loadUsers();
       if(users[currentUser]){ users[currentUser].data = state; saveUsers(users); return; }
@@ -5131,20 +5148,25 @@ var EXP = [];
         });
       });
     }
+    /* Cloud se Pro status taza kar lo: admin ne approve/reject kiya ho to buyer ko
+       naya status mil jaye. Ye sirf Pro page par nahi — har navigation par chalti
+       hai, taake approve hote hi buyer jahan bhi ho use Pro on nazar aaye aur
+       header ka "Go Pro" button bhi "PRO ✓" ban jaye. Cloud ka pro=true hamesha
+       jeet-ta hai; local stale pro=false use kabhi nahi daba sakta. */
+    function syncProFromCloud(){
+      if(!fbReady || !currentUid || syncProFromCloud._busy) return;
+      syncProFromCloud._busy = true;
+      cloudLoadProfile(currentUid, function(prof){
+        syncProFromCloud._busy = false;
+        if(!prof || !prof.data) return;
+        var cd = fixState(prof.data), changed = false;
+        if(cd.pro && !state.pro){ state.pro = true; state.proPending = ''; state.proRejected = ''; changed = true; }
+        else if(!cd.pro && cd.proRejected && !cd.proPending && state.proPending){ state.proPending = ''; state.proRejected = cd.proRejected; changed = true; }
+        if(changed){ saveProgress(); applyStatic(); refresh(); }
+      });
+    }
     function renderPro(){
-      /* Cloud se status taza kar lo: admin ne approve/reject kiya ho to buyer ko
-         isi page par naya status nazar aaye */
-      if(fbReady && currentUid && !renderPro._syncing){
-        renderPro._syncing = true;
-        cloudLoadProfile(currentUid, function(prof){
-          renderPro._syncing = false;
-          if(!prof || !prof.data) return;
-          var cd = fixState(prof.data), changed = false;
-          if(cd.pro && !state.pro){ state.pro = true; state.proPending = ''; state.proRejected = ''; changed = true; }
-          else if(!cd.pro && cd.proRejected && !cd.proPending && state.proPending){ state.proPending = ''; state.proRejected = cd.proRejected; changed = true; }
-          if(changed){ saveProgress(); if(view === 'pro') renderPro(); }
-        });
-      }
+      syncProFromCloud();
       var feats = [[IC.layers, t('proF1t'), t('proF1d')], [IC.play, t('proF2t'), t('proF2d')], [IC.trophy, t('proF3t'), t('proF3d')], [IC.medal, t('proF4t'), t('proF4d')]];
       var html = '<button type="button" class="backbtn" id="bkHomeP">' + IC.arrowL + t('back') + '</button>' +
         '<div class="pro-hero"><h1>' + t('proTitle') + ' ★</h1><p>' + t('proDesc') + '</p></div>' +
@@ -5303,6 +5325,9 @@ var EXP = [];
         loadAdminPayments();
       });
     }
+    /* Approve/Reject ka koi bhi error ya verify-warning admin ko yahin dikhta hai —
+       pehle error chup chaap dab jata tha aur list jhooti "Approved" dikha deti thi */
+    var adminNotice = '';
     function loadAdminPayments(){
       var box = $('adminList'); if(!box) return;
       box.innerHTML = '<div class="empty-note">' + t('admLoading') + '</div>';
@@ -5312,7 +5337,7 @@ var EXP = [];
         qs.forEach(function(d){ var p = d.data(); p._id = d.id; rows.push(p); });
         var nP = 0, nA = 0, nR = 0;
         rows.forEach(function(p){ var s = p.status || 'pending'; if(s === 'approved') nA++; else if(s === 'rejected') nR++; else nP++; });
-        var head = '<div class="admin-summary"><span class="chip">' + t('admPend') + ': <b>' + nP + '</b></span><span class="chip">' + t('admAppr') + ': <b>' + nA + '</b></span><span class="chip">' + t('admRej') + ': <b>' + nR + '</b></span><button type="button" class="mini-btn" id="adminRefresh">' + t('admRefresh') + '</button></div>';
+        var head = (adminNotice ? '<div class="auth-err show" style="margin:0 0 12px">' + escHtml(adminNotice) + '</div>' : '') + '<div class="admin-summary"><span class="chip">' + t('admPend') + ': <b>' + nP + '</b></span><span class="chip">' + t('admAppr') + ': <b>' + nA + '</b></span><span class="chip">' + t('admRej') + ': <b>' + nR + '</b></span><button type="button" class="mini-btn" id="adminRefresh">' + t('admRefresh') + '</button></div>';
         if(!rows.length){
           box.innerHTML = head + '<div class="empty-note">' + t('admNone') + '</div>' + rulesCardHtml();
         } else {
@@ -5352,20 +5377,66 @@ var EXP = [];
     function decidePayment(pid, approve){
       var ref = fbDb.collection('payments').doc(pid);
       ref.get().then(function(snap){
-        if(!snap.exists){ loadAdminPayments(); return; }
+        if(!snap.exists){
+          adminNotice = 'Payment record nahi mila — list dobara load kar di hai.';
+          loadAdminPayments();
+          return;
+        }
         var p = snap.data();
-        return ref.update({ status: approve ? 'approved' : 'rejected', decidedAt: Date.now(), decidedBy: currentUid || '' }).then(function(){
-          if(!p.uid) return null;
-          var uref = fbUserDoc(p.uid);
-          return uref.get().then(function(us){
-            var d = us.exists ? (us.data() || {}) : {};
+        if(approve && !p.uid){
+          /* Buyer ki UID hi mojood nahi — Pro kisi account par on nahi ho sakta.
+             Payment ko approved MAT likho; admin ko saaf error dikhao taake
+             jhoota "Approved — Pro is on" kabhi nazar na aaye */
+          adminNotice = 'Is payment mein buyer ki UID mojood nahi hai — Pro on nahi ho sakta, is liye Approve nahi lagaya gaya.';
+          loadAdminPayments();
+          return;
+        }
+        var uref = p.uid ? fbUserDoc(p.uid) : null;
+        var uget = uref ? uref.get() : Promise.resolve(null);
+        uget.then(function(us){
+          /* Dono writes EK writeBatch mein: payment ka status aur buyer ka Pro
+             ya dono saath lagte hain ya koi nahi — aadha approve (payment
+             approved, buyer ka Pro band) ab mumkin hi nahi */
+          var batch = fbDb.batch();
+          batch.update(ref, { status: approve ? 'approved' : 'rejected', decidedAt: Date.now(), decidedBy: currentUid || '' });
+          if(uref){
+            var d = (us && us.exists) ? (us.data() || {}) : {};
             var st = fixState(d.data || freshState());
             if(approve){ st.pro = true; st.proPending = ''; st.proRejected = ''; }
             else { st.proPending = ''; st.proRejected = p.tid || ''; }
-            return uref.set({ data: st, updatedAt: Date.now() }, { merge: true });
+            batch.set(uref, { data: st, updatedAt: Date.now() }, { merge: true });
+          }
+          return batch.commit();
+        }).then(function(){
+          if(!approve || !uref){ adminNotice = ''; loadAdminPayments(); return; }
+          /* Verify: buyer ka document dobara parh kar confirm karo ke Pro ASAL
+             mein on hai — "Approved — Pro is on" tab hi dikhega jab
+             users/{uid}.data.pro === true parh kar confirm ho jaye */
+          uref.get().then(function(vs){
+            var vd = (vs && vs.exists) ? (vs.data() || {}) : {};
+            if(vd.data && vd.data.pro === true){
+              adminNotice = '';
+              loadAdminPayments();
+            } else {
+              /* Pro verify nahi hua: payment ko wapas pending kar do taake
+                 admin dobara Approve daba sake, aur wajah saaf dikhao */
+              ref.update({ status: 'pending' }).then(function(){ loadAdminPayments(); }, function(){ loadAdminPayments(); });
+              adminNotice = 'Approve likha gaya lekin buyer ke account mein Pro verify NAHI hua — payment wapas Pending kar di hai, Approve dobara dabayein.';
+            }
+          }).catch(function(){
+            adminNotice = 'Approve likh diya gaya lekin verify nahi ho saka (internet check karein) — list dobara load karke status confirm karein.';
+            loadAdminPayments();
           });
+        }).catch(function(err){
+          /* Error chhupana nahi: admin ko wajah dikhao — payment pending hi
+             rahe gi, koi jhooti kamyabi nahi dikhe gi */
+          adminNotice = 'Faisla save NAHI hua (' + (err && err.code ? err.code : 'error') + ') — payment abhi Pending hai, dobara koshish karein.';
+          loadAdminPayments();
         });
-      }).then(function(){ loadAdminPayments(); }).catch(function(){ loadAdminPayments(); });
+      }).catch(function(err){
+        adminNotice = 'Payment parhi nahi ja saki (' + (err && err.code ? err.code : 'error') + ') — dobara koshish karein.';
+        loadAdminPayments();
+      });
     }
 
     /* ================= CERTIFICATE ================= */
@@ -5627,13 +5698,14 @@ var EXP = [];
       b.addEventListener('click', function(e){
         e.preventDefault();
         if(!currentUser){ renderAuth(); showView('auth'); return; }
+        syncProFromCloud();
         var n = b.getAttribute('data-nav');
         if(n === 'progress' || n === 'learn' || n === 'profile'){ renderProgress(); showView('progress'); }
         else if(n === 'pro'){ renderPro(); showView('pro'); }
         else { renderHome(); showView('home'); if(n === 'home-courses'){ setTimeout(function(){ var g = $('courseGrid'); if(g) g.scrollIntoView({ behavior: 'smooth' }); }, 60); } }
       });
     });
-    $('logoHome').addEventListener('click', function(e){ e.preventDefault(); if(!currentUser){ renderAuth(); showView('auth'); return; } renderHome(); showView('home'); });
+    $('logoHome').addEventListener('click', function(e){ e.preventDefault(); if(!currentUser){ renderAuth(); showView('auth'); return; } syncProFromCloud(); renderHome(); showView('home'); });
     $('xpChip').addEventListener('click', function(){ if(!currentUser) return; renderProgress(); showView('progress'); });
     $('userChip').addEventListener('click', function(){ if(!currentUser) return; renderProgress(); showView('progress'); });
     document.querySelectorAll('.lang-switch button').forEach(function(b){
